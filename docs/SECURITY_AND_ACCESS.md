@@ -21,91 +21,70 @@
 
 ## 1. Authentication System
 
-### 1.1 Sign-Up Process
+### 1.1 Account Provisioning & First Login
 
-| Step | Detail |
-|------|--------|
-| Email Validation | Format check, MX record verification, disposable email rejection |
-| Password Strength | Min 12 chars; must include upper, lower, digit, special character |
-| Terms Acceptance | Explicit checkbox required — pre-ticked boxes are prohibited |
-| Email Verification | 24-hour expiry link; account locked until confirmed |
-| Welcome Sequence | User created → default role assigned → welcome email dispatched |
+The app uses Supabase Auth as the identity provider. Application roles are
+resolved from database records, not from editable `user_metadata`.
+
+| Flow | Current implementation |
+|------|------------------------|
+| New customer sign-up | `authApi.signUp` creates a Supabase Auth user with `user_metadata` used only for initial profile sync. |
+| Legacy customer/officer provisioning | Admin Security screen calls the `provision-user-auth` Edge Function in batches. The function creates or links missing `auth.users` records, updates `public.users.auth_user_id`, syncs officer links, and upserts `profiles.password_set = false`. |
+| First-login claim | Customer/officer taps **Get a login code**. `sendLoginOtp` uses `shouldCreateUser: false` to avoid typo-driven account creation or account enumeration. |
+| Password setup | `CreatePasswordScreen` calls Supabase `auth.updateUser({ password })`, then `complete_password_setup` to mark the account as claimed. |
+| Password policy | Current client validation is 8+ characters with upper case, lower case, and a number, mirroring the Supabase project policy used by `CreatePasswordScreen`. |
 
 ### 1.2 Login Flow
 
 | Step | Detail |
 |------|--------|
-| 1. Client Validation | Format check; 5 failed attempts locks account for 15 minutes |
-| 2. Server Verification | bcrypt hash comparison (cost factor 12); blocked/suspended check |
-| 3. 2FA Check (Admin) | 6-digit OTP sent via email; 5-minute expiry; 5 attempt limit |
-| 4. JWT Generation | Payload: `sub`, `email`, `role`, `iat`, `exp` (30 min); signed HS256 |
-| 5. Secure Storage | JWT → iOS Keychain / Android Keystore; refresh token encrypted |
-| 6. Session Init | Redux auth state updated; navigate to role-appropriate MainNavigator |
+| 1. Portal selection | User chooses Customer, Officer, or Admin on `LandingScreen`; login rejects accounts whose authoritative DB role does not match the selected portal. |
+| 2. Identifier resolution | Non-admin users can enter email or username. `resolveLoginEmail` calls `email_for_identifier`; unknown identifiers continue to OTP screens without revealing account existence. |
+| 3. Password verification | `signInWithPassword` delegates hashing, token issuance, and refresh-token handling to Supabase Auth. |
+| 4. Role resolution | `fetchMyRole` calls `get_my_role`; `AppNavigator` waits for `roleStatus === 'ready'` before rendering a role navigator. |
+| 5. Admin MFA | Admin password login always hands off to `AdminMfaScreen` before committing the session. |
+| 6. Session window | `touch_full_login` stamps the full-login time after successful login. Admin sessions use `get_admin_session_hours` (default 24h); customer/officer silent restore is capped at 30 days and requires `password_set = true`. |
 
-### 1.3 JWT Token Management
+### 1.3 Session & Token Management
 
-```
-JWT Access Token
-├── Duration:  30 minutes
-├── Storage:   iOS Keychain / Android Keystore
-├── Usage:     Authorization header on every API request
-└── Refresh:   Automatic — silent refresh when within 5 min of expiry
+Supabase Auth owns JWT creation, password hashing, refresh-token rotation, and
+MFA assurance levels. The React Native client configures `supabase-js` with:
 
-Refresh Token
-├── Duration:  7 days
-├── Storage:   Encrypted secure storage
-├── Rotation:  New token issued on each use; old token blacklisted
-└── Invalidation triggers: logout, password change, 2FA disable, account block
-```
+- `persistSession: true` and `autoRefreshToken: true`
+- the app's hybrid secure storage adapter (`secureStorageAdapter`) for persisted
+  Supabase session material
+- a mutex-protected refresh path in `supabaseBaseQuery`, refreshing when the
+  access token has less than 60 seconds remaining
+- local sign-out cleanup when Supabase reports an invalid or missing refresh token
 
-**Token refresh flow:**
-```
-JWT expires
-     │
-     ▼
-Send refresh token → POST /auth/refresh
-Verify: signature + expiry + blacklist
-     │
-     ▼ Valid
-Issue new JWT + new refresh token
-Old refresh token → blacklisted in DB
-     │
-     ▼
-Replay queued in-flight requests with new JWT
-```
+The Redux auth slice stores the current Supabase `Session` for app state, but
+navigation remains blocked until the authoritative DB role is committed via
+`setResolvedRole`.
 
-### 1.4 Two-Factor Authentication (Admin Only)
+### 1.4 Two-Factor Authentication (Admin)
 
-**Implementation:** TOTP (Time-based One-Time Password) via `speakeasy` library
+Admin MFA uses native Supabase MFA TOTP, not a custom `speakeasy` secret store.
 
-```typescript
-// Enable 2FA — generate secret and QR code
-const enable2FA = async (userId: string) => {
-  const secret = speakeasy.generateSecret({
-    name: 'Prime Fibernet',
-    issuer: 'Prime Fibernet',
-    length: 32
-  });
-  const qrCode = await QRCode.toDataURL(secret.otpauth_url);
-  // Store secret AES-256 encrypted in DB
-  // User scans QR code with authenticator app (Google Authenticator, Authy)
-  // User enters 6-digit code to confirm enrollment
-  return { qrCode, backupCodes };
-};
+| Area | Behavior |
+|------|----------|
+| Login challenge | `AdminMfaScreen` lists verified TOTP factors. If one exists, it calls `auth.mfa.challenge` and `auth.mfa.verify` with the 6-digit authenticator code. |
+| First enrollment | If no verified TOTP factor exists, `AdminMfaScreen` removes stale unverified TOTP factors, enrolls a new `factorType: 'totp'`, and shows the Supabase-provided QR URI and secret. |
+| Settings enrollment | Admin Settings -> Security uses `MfaEnrollModal` for voluntary enrollment and cleans up unverified factors when the modal is cancelled. |
+| Assurance checks | `useMfaGate` reads `auth.mfa.getAuthenticatorAssuranceLevel()` and treats `currentLevel === 'aal2'` as verified. |
+| Session commit | After MFA verification, the app reloads the Supabase session, rechecks `get_my_role`, stamps `touch_full_login`, then commits the admin session. |
 
-// Verify TOTP during login
-const verify2FA = (secret: string, token: string): boolean => {
-  return speakeasy.totp.verify({
-    secret,
-    encoding: 'base32',
-    token,
-    window: 2  // ±2 period tolerance for clock skew
-  });
-};
-```
+Operational constraints:
 
-- Backup codes generated at enrollment (single-use, AES-256 encrypted in DB)
-- 2FA disable triggers full session invalidation and security notification email
+- Admin role decisions must continue to come from `get_my_role` / database rows,
+  never from `user_metadata`.
+- Admin TOTP secrets are managed by Supabase MFA; do not add a parallel TOTP
+  table or app-managed secret unless the auth architecture is deliberately
+  changed.
+- The generated TypeScript database types currently include `get_my_role` and
+  `get_admin_session_hours`; client code also expects `email_for_identifier`,
+  `get_login_state`, `complete_password_setup`, and `touch_full_login` RPCs.
+  Keep migrations, generated types, and client auth flows in sync when changing
+  login behavior.
 
 ---
 
