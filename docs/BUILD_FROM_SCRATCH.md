@@ -352,7 +352,66 @@ Deploy all under `supabase/functions/`:
 
 **Deploy rule:** Always apply migrations and functions via Supabase MCP or CLI — see `.cursor/rules/supabase-deploy.mdc`.
 
-### 6.4 RLS & security
+### 6.4 Notification automation runbook
+
+The admin notification center is backed by Supabase tables plus Edge
+Functions, not by a client-only queue. Use this map when changing notification
+copy, delivery, or schedules.
+
+| Flow | Source of truth | Runtime path |
+|------|-----------------|--------------|
+| Manual broadcast | `broadcast_notifications`, `notification_recipients` | Admin creates a draft in `NotificationCenterScreen` / `CreateNotificationScreen`; `sendNotification()` invokes `send-broadcast-notification`. |
+| Scheduled one-off send | `broadcast_notifications.status = 'scheduled'`, `scheduled_at` | `process-scheduled-notifications` finds due rows and calls the shared delivery helper. |
+| Recurring campaign | `notification_recurring_schedules` | `process-recurring-notifications` creates an auto-generated broadcast, delivers it, then advances `next_run_at`. |
+| Event-triggered notification | `notification_automation_rules` | `triggerAutoNotification()` is called from request/ticket services and invokes `send-broadcast-notification`. |
+| In-app portal inbox | `portal_notifications` | `usePortalNotificationsSync()` subscribes to inserts for the signed-in auth user and invalidates RTK Query caches. |
+
+**Delivery behavior**
+
+- `send-broadcast-notification` accepts a `notificationId` and requires admin
+  access unless called with the service-role bearer used by cron/system jobs.
+- Delivery is centralized in `supabase/functions/_shared/notificationDelivery.ts`.
+  It resolves audiences from `users`, `subscriptions`, `officers`, and
+  `user_fcm_tokens`, sends Expo push messages in batches of 100, inserts
+  portal inbox rows when in-app notifications are enabled, and writes delivery
+  totals back to `broadcast_notifications`.
+- Audience types are `all_users`, `active_users`, `inactive_users`,
+  `specific_plan`, `specific_area`, `specific_users`, `officers`, `admins`,
+  `all_staff`, and `custom_segment`. `specific_area` matches `users.city`.
+- Global toggles live in `general_settings.notif_push` and
+  `general_settings.notif_in_app`; either can disable that channel without
+  changing individual automation rules.
+
+**Cron wiring**
+
+`20260633000000_notification_delivery_fix.sql` documents the project-level cron
+jobs but does not install a schedule automatically. Configure these in the
+linked Supabase project (Dashboard scheduled functions or `pg_cron`):
+
+| Job | Recommended cadence | Function |
+|-----|---------------------|----------|
+| Scheduled broadcasts | Every 10 minutes | `process-scheduled-notifications` |
+| Recurring broadcasts | Every 15 minutes | `process-recurring-notifications` |
+
+Both functions must run with a service-role Authorization header so they can
+read scheduled rows, insert recipients, and bypass user-scoped RLS safely.
+
+**Common pitfalls**
+
+- Expo push tokens are only registered by `useNotifications()` on supported
+  native/dev builds and physical devices; Expo Go and web do not produce remote
+  push tokens, so those users rely on `portal_notifications`.
+- If an audience receives in-app rows but no push, check `user_fcm_tokens` for
+  an active token and confirm `general_settings.notif_push` is not false.
+- Rows stuck in `sending` for more than five minutes are marked
+  `partially_failed` by `recoverStuckSending()` in the scheduled processor.
+- Template variables are strict: `triggerAutoNotification()` calls
+  `assertNoUnresolvedTemplateTokens()`, so every `{token}` in a rule must be
+  provided by the calling code.
+- Deep links are passed in push data as `deepLinkUrl`; keep them aligned with
+  `navigation/linking.ts` route prefixes.
+
+### 6.5 RLS & security
 
 - Every table has Row Level Security policies.
 - Customers see only their rows; officers see assigned scope; admins use `is_admin()` helper.
