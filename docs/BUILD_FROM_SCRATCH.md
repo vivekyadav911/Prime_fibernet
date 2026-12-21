@@ -323,7 +323,85 @@ user_fcm_tokens   — push notification tokens
 
 Generated types: `apps/unified-app/src/types/database.ts` (regenerate after schema changes).
 
-### 6.3 Edge Functions
+### 6.3 Attendance workflow and operations
+
+Officer attendance is a direct Supabase data flow, not an Edge Function flow.
+The source-backed path is:
+
+```
+OfficerAttendanceDashboard
+  -> hooks/attendance/useAttendance.ts
+  -> services/AttendanceService.ts
+  -> services/api/attendanceApi.ts
+  -> Supabase tables/RPCs
+```
+
+**Canonical records**
+
+| Area | Source of truth | Notes |
+|------|-----------------|-------|
+| Daily attendance | `shifts` | One row per officer per company-local day; stores check-in/out times, `attendance_status`, geofence, distances, working hours, manual override metadata, and `location_mocked`. |
+| Geofence access | `geofences`, `geofence_officer_assignments` | Officers can clock in/out only against active zones assigned to them. Geometry may be circle or polygon. |
+| Out-of-zone review | `attendance_approval_requests`, `attendance_approval_audit_log` | One pending request per officer/type/day; admin decisions are audited. |
+| Leave | `leave_requests`, leave balances | `on_leave` manual entries require an approved leave covering the date. |
+| Officer notifications | `portal_notifications` | Approval review RPCs notify officers when requests are approved or rejected. |
+
+**Check-in/check-out constraints**
+
+- `company_local_today()` resolves the attendance date from
+  `general_settings.timezone`, falling back to `Asia/Kolkata`. Use this when
+  debugging date-boundary issues; do not assume UTC equals the attendance day.
+- `AttendanceService` requires assigned active geofences, live GPS, and accuracy
+  of 100m or better before calling the mutation.
+- Inside-zone check-in inserts a `shifts` row with `status = active`,
+  `attendance_status = present`, `check_in_method = manual_inside`, geofence ID,
+  distance, and mocked-location flag.
+- Check-out updates the active `shifts` row with `check_out_time`,
+  `check_out_method = manual_inside`, distance, `working_hours`, and
+  `status = completed`.
+- Offline check-in/check-out/approval attempts are queued through
+  `SyncManager`; the UI tells the officer the action will sync later.
+- Current client-facing behavior allows **one completed attendance per officer
+  per company-local day**. After check-out, new check-in and check-in approval
+  attempts return `SHIFT_ALREADY_COMPLETED`; use admin correction flows for
+  fixes instead of trying to start a second shift.
+
+**Approval workflow**
+
+1. If the officer is outside the selected/assigned geofence, the app surfaces a
+   request-approval path instead of writing attendance directly.
+2. `requestApproval` writes `attendance_approval_requests` with request type
+   (`out_of_zone_checkin`, `out_of_zone_checkout`, etc.), requested coordinates,
+   distance from fence, optional photo proof, reason, geofence, and attendance
+   date.
+3. The DB enforces one pending request per officer/type/day. Re-submitting the
+   same request returns the existing row; changing the selected zone cancels the
+   old pending request before creating a new one.
+4. Admin review calls `review_attendance_approval(request_id, action, notes)`.
+   Approving check-in creates or patches an active `shifts` row with
+   `check_in_method = approved_outside`; approving check-out completes the active
+   row and computes `working_hours`. Rejection records audit history and notifies
+   the officer.
+5. Officer screens subscribe to Supabase Realtime on `shifts` and
+   `attendance_approval_requests`; updates invalidate Attendance/Approvals RTK
+   Query tags and surface local notifications/toasts.
+
+**Admin runbook**
+
+- Manual entries go through `admin_manual_attendance_entry`, which requires a
+  reason of at least 3 characters.
+- Overriding an existing geofence-verified check-in requires
+  `p_confirm_override = true`; the previous/new values are written to
+  `attendance_manual_audit_log`.
+- Future dates may only be set to `on_leave` or `holiday`.
+- For date or status mismatches, check in this order:
+  1. `general_settings.timezone` and `company_local_today()`
+  2. The officer's active geofence assignment
+  3. Existing `shifts` row for `(officer_id, shift_date)`
+  4. Pending `attendance_approval_requests` for the same officer/type/day
+  5. Realtime/RTK cache invalidation on officer screens
+
+### 6.4 Edge Functions
 
 Deploy all under `supabase/functions/`:
 
@@ -352,7 +430,7 @@ Deploy all under `supabase/functions/`:
 
 **Deploy rule:** Always apply migrations and functions via Supabase MCP or CLI — see `.cursor/rules/supabase-deploy.mdc`.
 
-### 6.4 RLS & security
+### 6.5 RLS & security
 
 - Every table has Row Level Security policies.
 - Customers see only their rows; officers see assigned scope; admins use `is_admin()` helper.
@@ -468,6 +546,9 @@ supabase functions deploy <name>  # Deploy one function
 | Expo starts wrong app | Use `pnpm dev` from repo root, not `npx expo start` at root |
 | Auth works but empty data | Check RLS policies; verify user role in `profiles` |
 | Payments fail | Gateway credentials in Admin → Settings → Payment gateways |
+| Officer cannot check in | Verify assigned active geofence, GPS accuracy <=100m, location permission, and no completed `shifts` row for `company_local_today()` |
+| Attendance date looks wrong near midnight | Check `general_settings.timezone`; attendance uses `company_local_today()`, not raw UTC date |
+| Out-of-zone approval repeats | Check pending `attendance_approval_requests` for same officer/type/day; duplicates return or block on the existing pending row |
 | Push notifications don't send | FCM token stored? Edge function deployed? Check `user_fcm_tokens` RLS |
 | Modal header under status bar | Use `FullScreenModalShell` / `ModalSheetHeader` — see `safe-area-keyboard.mdc` |
 | Type errors after migration | Regenerate `database.ts` from Supabase types |
