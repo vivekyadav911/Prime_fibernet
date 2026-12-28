@@ -246,11 +246,11 @@ prime-fibernet-rn/
 
 | Navigator | Responsibility |
 |-----------|---------------|
-| `AppNavigator` | Root — checks auth state, routes to Auth or Main |
-| `AuthNavigator` | Unauthenticated stack: Login → Signup → Forgot Password |
-| `MainNavigator` | Role-gated: Customer tabs / Officer drawer / Admin drawer |
-| `CustomerNavigator` | Bottom tabs: Home, Plans, Payments, Requests, Profile |
-| `OfficerNavigator` | Drawer: Dashboard, Requests, Map, Shifts, Inventory |
+| `AppNavigator` | Root — checks auth, MFA, platform, and resolved role; mounts Auth, WebUnsupported, Customer, Officer, or Admin |
+| `AuthNavigator` | Unauthenticated stack: Landing → Login → OTP/claim → Forgot Password / Admin MFA |
+| `CustomerNavigator` | Mobile bottom tabs: Home, Plans, Payments, Support, Profile |
+| `OfficerNavigator` | Mobile-only shell: LocationGate → OfficerTabs, plus root Profile and RequestDetail routes |
+| `OfficerTabNavigator` | Officer tabs: Dashboard, Tickets, Attendance, Payments, Settings; each tab owns a nested native stack |
 | `AdminNavigator` | Drawer: Dashboard, Users, Officers, Plans, Analytics, Settings |
 
 ### 2.4 Redux Store Structure

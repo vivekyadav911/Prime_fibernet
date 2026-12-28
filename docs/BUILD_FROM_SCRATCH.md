@@ -138,7 +138,7 @@ pnpm typecheck   # TypeScript across packages
 pnpm lint        # ESLint via turbo
 ```
 
-**Login flow:** App → Auth screen → sign in → `AppNavigator` routes by `profiles.role` to Customer tabs, Officer drawer, or Admin drawer.
+**Login flow:** App → Auth screen → sign in → `AppNavigator` resolves `profiles.role` and mounts Customer tabs, the Officer mobile tab shell, or the Admin drawer. Customer and officer roles are mobile-only; web sends them to `WebUnsupported`.
 
 ---
 
@@ -151,7 +151,7 @@ Prime_fibernet/
 │   │   ├── screens/
 │   │   │   ├── admin/         Admin modules (finance, HR, support…)
 │   │   │   ├── customer/      Customer tabs + stacks
-│   │   │   ├── officer/       Officer drawer + field ops
+│   │   │   ├── officer/       Officer tab shell + field ops
 │   │   │   └── common/        Shared screens (auth, PDF viewer)
 │   │   ├── components/
 │   │   │   ├── admin/         FormField, SectionCard, KPI cards…
@@ -232,24 +232,30 @@ Features below reflect **what is implemented in the codebase** (navigation + scr
 
 ### 5.3 Officer features
 
-**Navigation:** `OfficerNavigator.tsx` — LocationGate → drawer
+**Navigation:** `OfficerNavigator.tsx` — `LocationGate` → `OfficerTabs`
 
 | Module | Screens | Notes |
 |--------|---------|-------|
-| Location gate | `LocationGateScreen` | GPS required before access |
-| Dashboard | `OfficerDashboardScreen` | Shift, today's jobs |
-| Requests | `OfficerRequestsStackNav` | Accept → resolve workflow |
-| Map | `OfficerMapScreen` | Live location, job pins |
-| Attendance | `OfficerAttendanceDashboard`, `AttendanceHistoryScreen` | Geofenced clock-in/out |
-| Collections | `OfficerCollectionsStackNav`, `CollectPaymentScreen` | Assigned customers, cash collection |
-| Inventory | `OfficerInventoryScreen` | Assigned equipment |
-| Payslips | `OfficerPayslipStackNav` | View/download PDF |
-| Leave | `OfficerLeaveStackNav` | Leave requests |
-| Notifications | `OfficerPortalNotificationsScreen` | Portal alerts |
-| Support chat | `OfficerSupportChatScreen` | Internal support |
-| Profile | `OfficerProfileStackNav` | Officer profile |
-| Invoices | `InvoiceScreen` | Generate/view invoice on collection |
-| Employment contract | Contract signature prompt modal | E-sign flow |
+| Location gate | `LocationGateScreen` | First route; requests location permission, then `replace('OfficerTabs')` |
+| Dashboard tab | `OfficerDashboardStackNav` → `OfficerDashboardScreen` | Shift status, today's jobs, profile shortcut |
+| Tickets tab | `OfficerRequestsStackNav` → `OfficerRequestsScreen` | Ticket queue; `RequestDetail` is a root officer stack route |
+| Attendance tab | `OfficerAttendanceStackNav` → `OfficerAttendanceDashboard`, `AttendanceHistoryScreen` | Geofenced clock-in/out and shift history |
+| Payments tab | `OfficerPaymentsStackNav` → `OfficerCollectionsStackNav`, `InvoiceScreen`, `CollectPaymentScreen` | Assigned customers, cash collection, invoices |
+| Settings tab | `OfficerSettingsStackNav` → settings, map, inventory, support, notifications, leave, payslips | Secondary officer tools grouped outside the primary tabs |
+| Profile stack | `OfficerProfileStackNav` | Root-level stack for profile, password change, employment contract, PDF viewer |
+| Shell sync hooks | `OfficerTabNavigator` | Starts portal notification sync, ticket sync, and Android back behavior |
+
+#### Officer shell developer notes
+
+- `AppNavigator.tsx` mounts `OfficerNavigator` only when the authenticated role is `officer`, MFA is not pending, and the platform is not web.
+- `OfficerTabNavigator.tsx` owns the five visible tabs: Dashboard, Tickets, Attendance, Payments, Settings. Each tab is a nested native stack.
+- Use `navigation/officerShellNavigation.ts` helpers when jumping across tabs or into the root Profile stack; they find the correct parent navigator before falling back to a root `OfficerTabs` dispatch.
+- Android back behavior is intentional: if a nested officer stack can pop, it pops; if the officer is at the root of a non-Dashboard tab, back returns to Dashboard before exiting.
+- Deep links are defined in `navigation/linking.ts`. Examples:
+  - `primefiber://officer/dashboard`
+  - `primefiber://officer/attendance/history`
+  - `primefiber://officer/collections/customer/:customerId`
+  - `primefiber://officer/profile/employment-contract`
 
 ### 5.4 Admin features
 
